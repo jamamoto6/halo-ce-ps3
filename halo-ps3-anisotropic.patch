@@ -1,0 +1,70 @@
+diff --git a/port/ps3/spu/spu_direct3d.c b/port/ps3/spu/spu_direct3d.c
+index e023e24..4062f29 100644
+--- a/port/ps3/spu/spu_direct3d.c
++++ b/port/ps3/spu/spu_direct3d.c
+@@ -3257,6 +3257,11 @@ static uint32_t anisotropy_level(uint32_t maximum)
+ 		maximum >= 4 ? 2 : maximum >= 2 ? 1 : 0;
+ }
+ 
++/* anisotropic filtering of the game's flat, mipmapped, linearly filtered textures: 0 (off), 2, 4, 8 or 16 */
++#define PORT_ANISOTROPY 8
++/* 1: those textures are drawn from their largest level only (they shimmer in the distance) */
++#define PORT_NO_MIPMAPS 0
++
+ static void sampler_fill(int stage, gpu_texture *texture)
+ {
+ 	uint32_t *s = texture_state[stage];
+@@ -3283,6 +3288,18 @@ static void sampler_fill(int stage, gpu_texture *texture)
+ 	texture->minimum_level = (uint16_t)(mipmapped ? lowest << 8 : 0);
+ 	texture->maximum_level = (uint16_t)(mipmapped ? top << 8 : 0);
+ 	texture->border = s[D3DTSS_BORDERCOLOR];
++
++	/* cube and 3D maps, point sampling and render targets keep the game's filtering */
++	if (mip_filter != D3DTEXF_NONE && !point && !texture->cube && texture->dimension == GCM_TEXTURE_DIMS_2D)
++	{
++		if (PORT_ANISOTROPY && texture->anisotropy < anisotropy_level(PORT_ANISOTROPY))
++			texture->anisotropy = anisotropy_level(PORT_ANISOTROPY);
++		if (PORT_NO_MIPMAPS)
++		{
++			texture->minify = GCM_TEXTURE_LINEAR;
++			texture->maximum_level = texture->minimum_level;
++		}
++	}
+ }
+ 
+ /* a stage's palette as last read: its data, its words, their hash (palette_load's) */
+diff --git a/port/ps3/xbox/d3d8_rsx.c b/port/ps3/xbox/d3d8_rsx.c
+index c3ac864..b9c4817 100644
+--- a/port/ps3/xbox/d3d8_rsx.c
++++ b/port/ps3/xbox/d3d8_rsx.c
+@@ -2014,6 +2014,11 @@ static unsigned char anisotropy_level(DWORD maximum)
+ 		maximum >= 4 ? 2 : maximum >= 2 ? 1 : 0;
+ }
+ 
++/* anisotropic filtering of the game's flat, mipmapped, linearly filtered textures: 0 (off), 2, 4, 8 or 16 */
++#define PORT_ANISOTROPY 8
++/* 1: those textures are drawn from their largest level only (they shimmer in the distance) */
++#define PORT_NO_MIPMAPS 0
++
+ static void sampler_fill(int stage, struct ps3_gpu_texture *texture)
+ {
+ 	DWORD *state = texture_state[stage];
+@@ -2040,6 +2045,18 @@ static void sampler_fill(int stage, struct ps3_gpu_texture *texture)
+ 	texture->minimum_level = (uint16_t)(mipmapped ? lowest << 8 : 0);
+ 	texture->maximum_level = (uint16_t)(mipmapped ? top << 8 : 0);
+ 	texture->border = state[D3DTSS_BORDERCOLOR];
++
++	/* cube and 3D maps, point sampling and render targets keep the game's filtering */
++	if (mip_filter != D3DTEXF_NONE && !point && !texture->cube && texture->dimension == GCM_TEXTURE_DIMS_2D)
++	{
++		if (PORT_ANISOTROPY && texture->anisotropy < anisotropy_level(PORT_ANISOTROPY))
++			texture->anisotropy = anisotropy_level(PORT_ANISOTROPY);
++		if (PORT_NO_MIPMAPS)
++		{
++			texture->minify = GCM_TEXTURE_LINEAR;
++			texture->maximum_level = texture->minimum_level;
++		}
++	}
+ }
+ 
+ /* a stage's palette as last read: its data, its words, as ARGB (palettes keep the Xbox's order: trap 27), their hash */
