@@ -1,5 +1,5 @@
 diff --git a/port/ps3/spu/spu_direct3d.c b/port/ps3/spu/spu_direct3d.c
-index e023e24..4062f29 100644
+index e023e24..6374eab 100644
 --- a/port/ps3/spu/spu_direct3d.c
 +++ b/port/ps3/spu/spu_direct3d.c
 @@ -3257,6 +3257,11 @@ static uint32_t anisotropy_level(uint32_t maximum)
@@ -33,6 +33,308 @@ index e023e24..4062f29 100644
  }
  
  /* a stage's palette as last read: its data, its words, their hash (palette_load's) */
+@@ -5397,8 +5414,8 @@ static void blit_quad(uint32_t display_width, uint32_t display_height, float lef
+ 		quad[corner][3] = 1.0f;
+ 		quad[corner][4] = corner == 0 || corner == 3 ? 0.0f : 1.0f;
+ 		quad[corner][5] = corner < 2 ? 0.0f : 1.0f;
+-		quad[corner][6] = 0.0f;
+-		quad[corner][7] = 1.0f;
++		quad[corner][6] = f_div(1.0f, f_sub(right, left));
++		quad[corner][7] = f_div(1.0f, f_sub(bottom, top));
+ 	}
+ 	dma_put(quad, vertices, sizeof(quad), TAG_MISC);
+ 	dma_wait(1 << TAG_MISC);
+@@ -5456,7 +5473,8 @@ static void blit_draw(uint32_t display_width, uint32_t display_height, uint32_t
+ 	blit.output_mask = 0x4000;
+ 	blit.register_count = 1;
+ 	gpu_set_vertex_program(&blit);
+-	rsx_fragment_program_location(present_program, 0x40, 2, 1, 1);
++	/* ps3_gpu.c's blit_draw: PS3_FXAA_REGISTERS, all of f[TEX0] */
++	rsx_fragment_program_location(present_program, 0x40, 10, 1, 0);
+ 	fragment.program = 0;
+ 	memset(&texture, 0, sizeof(texture));
+ 	texture.offset = offset;
+diff --git a/port/ps3/src/ps3_fxaa.h b/port/ps3/src/ps3_fxaa.h
+new file mode 100644
+index 0000000..c8a1666
+--- /dev/null
++++ b/port/ps3/src/ps3_fxaa.h
+@@ -0,0 +1,167 @@
++/* PS3_FXAA.H: a small FXAA (the short, 9-lookup form of Timothy Lottes' filter) as RSX fragment program
++instructions, for the present's blit. f[TEX0].xy is the pixel's coordinate, f[TEX0].zw one pixel's size.
++No branches. The colour is left in R0. */
++
++#ifndef __HALO_PS3_FXAA_H
++#define __HALO_PS3_FXAA_H
++
++#include <string.h>
++
++#include "ps3_rsx_program.h"
++
++/* the instructions below, and room for the brightness curve's two after them */
++#define PS3_FXAA_MAXIMUM_INSTRUCTIONS 72
++#define PS3_FXAA_REGISTERS 10
++
++static struct rsx_source fxaa_source(int type, int index, const char *swizzle)
++{
++	struct rsx_source source;
++	int component;
++
++	memset(&source, 0, sizeof(source));
++	source.type = (uint8_t)type;
++	source.index = (uint16_t)index;
++	for (component = 0; component < 4; component++)
++		source.swizzle[component] = (uint8_t)(swizzle[component] == 'x' ? 0 : swizzle[component] == 'y' ? 1 :
++			swizzle[component] == 'z' ? 2 : 3);
++	return source;
++}
++
++static struct rsx_source fxaa_negated(struct rsx_source source)
++{
++	source.negate = 1;
++	return source;
++}
++
++static struct rsx_source fxaa_absolute(struct rsx_source source)
++{
++	source.absolute = 1;
++	return source;
++}
++
++#define FXAA_R(index, swizzle) fxaa_source(_rsx_register_temporary, index, swizzle)
++#define FXAA_K fxaa_source(_rsx_register_constant, 0, "xyzw")
++#define FXAA_NONE fxaa_source(_rsx_register_none, 0, "xyzw")
++
++static void fxaa_emit(struct rsx_instruction *list, uint32_t *count, int opcode, int destination, int mask,
++	struct rsx_source a, struct rsx_source b, struct rsx_source c, float k0, float k1, float k2, float k3)
++{
++	struct rsx_instruction *instruction = &list[(*count)++];
++	int component;
++
++	memset(instruction, 0, sizeof(*instruction));
++	instruction->opcode = (uint8_t)opcode;
++	instruction->destination_type = _rsx_register_temporary;
++	instruction->destination = (uint8_t)destination;
++	instruction->mask = (uint8_t)mask;
++	instruction->condition = _rsx_condition_always;
++	for (component = 0; component < 4; component++)
++		instruction->condition_swizzle[component] = (uint8_t)component;
++	instruction->uniform = RSX_NO_UNIFORM;
++	instruction->source[0] = a;
++	instruction->source[1] = b;
++	instruction->source[2] = c;
++	instruction->constant[0] = k0;
++	instruction->constant[1] = k1;
++	instruction->constant[2] = k2;
++	instruction->constant[3] = k3;
++}
++
++#define FXAA_OP1(op, d, m, a) fxaa_emit(list, &count, op, d, m, a, FXAA_NONE, FXAA_NONE, 0, 0, 0, 0)
++#define FXAA_OP2(op, d, m, a, b) fxaa_emit(list, &count, op, d, m, a, b, FXAA_NONE, 0, 0, 0, 0)
++#define FXAA_OP3(op, d, m, a, b, c) fxaa_emit(list, &count, op, d, m, a, b, c, 0, 0, 0, 0)
++/* with the instruction's inline constant (FXAA_K reads it) */
++#define FXAA_OPK(op, d, m, a, b, c, k0, k1, k2, k3) fxaa_emit(list, &count, op, d, m, a, b, c, k0, k1, k2, k3)
++#define FXAA_LUMA(d, m, a) FXAA_OPK(_rsx_fp_dp3, d, m, a, FXAA_K, FXAA_NONE, 0.299f, 0.587f, 0.114f, 0.0f)
++
++/* R1: the coordinate and the pixel's size; R2: the pixel; R4: the corners' lumas (NW NE SW SE); R5: the pixel's
++luma, the lowest and the highest; R6: the blur's direction; R7, R8: the near and far blends */
++static uint32_t ps3_fxaa_instructions(struct rsx_instruction *list)
++{
++	static const float corners[4][2] = { { -0.5f, -0.5f }, { 0.5f, -0.5f }, { -0.5f, 0.5f }, { 0.5f, 0.5f } };
++	uint32_t count = 0;
++	int corner;
++
++	FXAA_OP1(_rsx_fp_mov, 1, _rsx_xyzw, fxaa_source(_rsx_register_input, _rsx_fp_input_texture0, "xyzw"));
++	for (corner = 0; corner < 4; corner++)
++	{
++		FXAA_OPK(_rsx_fp_mad, 9, _rsx_x | _rsx_y, FXAA_R(1, "zwzw"), FXAA_K, FXAA_R(1, "xyzw"),
++			corners[corner][0], corners[corner][1], 0.0f, 0.0f);
++		FXAA_OP1(_rsx_fp_tex, 3, _rsx_xyzw, FXAA_R(9, "xyzw"));
++		FXAA_LUMA(4, 1 << corner, FXAA_R(3, "xyzw"));
++	}
++	FXAA_OP1(_rsx_fp_tex, 2, _rsx_xyzw, FXAA_R(1, "xyzw"));
++	FXAA_LUMA(5, _rsx_x, FXAA_R(2, "xyzw"));
++
++	FXAA_OP2(_rsx_fp_min, 9, _rsx_x, FXAA_R(4, "xxxx"), FXAA_R(4, "yyyy"));
++	FXAA_OP2(_rsx_fp_min, 9, _rsx_y, FXAA_R(4, "zzzz"), FXAA_R(4, "wwww"));
++	FXAA_OP2(_rsx_fp_min, 9, _rsx_x, FXAA_R(9, "xxxx"), FXAA_R(9, "yyyy"));
++	FXAA_OP2(_rsx_fp_min, 5, _rsx_y, FXAA_R(9, "xxxx"), FXAA_R(5, "xxxx"));
++	FXAA_OP2(_rsx_fp_max, 9, _rsx_x, FXAA_R(4, "xxxx"), FXAA_R(4, "yyyy"));
++	FXAA_OP2(_rsx_fp_max, 9, _rsx_y, FXAA_R(4, "zzzz"), FXAA_R(4, "wwww"));
++	FXAA_OP2(_rsx_fp_max, 9, _rsx_x, FXAA_R(9, "xxxx"), FXAA_R(9, "yyyy"));
++	FXAA_OP2(_rsx_fp_max, 5, _rsx_z, FXAA_R(9, "xxxx"), FXAA_R(5, "xxxx"));
++
++	/* R9: NW + NE, SW + SE, NW + SW, NE + SE */
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_x, FXAA_R(4, "xxxx"), FXAA_R(4, "yyyy"));
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_y, FXAA_R(4, "zzzz"), FXAA_R(4, "wwww"));
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_z, FXAA_R(4, "xxxx"), FXAA_R(4, "zzzz"));
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_w, FXAA_R(4, "yyyy"), FXAA_R(4, "wwww"));
++	FXAA_OP2(_rsx_fp_add, 6, _rsx_x, FXAA_R(9, "yyyy"), fxaa_negated(FXAA_R(9, "xxxx")));
++	FXAA_OP2(_rsx_fp_add, 6, _rsx_y, FXAA_R(9, "zzzz"), fxaa_negated(FXAA_R(9, "wwww")));
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_z, FXAA_R(9, "xxxx"), FXAA_R(9, "yyyy"));
++	FXAA_OPK(_rsx_fp_mul, 9, _rsx_z, FXAA_R(9, "zzzz"), FXAA_K, FXAA_NONE,
++		1.0f / 32.0f, 1.0f / 32.0f, 1.0f / 32.0f, 1.0f / 32.0f);
++	FXAA_OPK(_rsx_fp_max, 9, _rsx_z, FXAA_R(9, "zzzz"), FXAA_K, FXAA_NONE,
++		1.0f / 128.0f, 1.0f / 128.0f, 1.0f / 128.0f, 1.0f / 128.0f);
++	FXAA_OP2(_rsx_fp_min, 9, _rsx_x, fxaa_absolute(FXAA_R(6, "xxxx")), fxaa_absolute(FXAA_R(6, "yyyy")));
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_x, FXAA_R(9, "xxxx"), FXAA_R(9, "zzzz"));
++	FXAA_OP1(_rsx_fp_rcp, 9, _rsx_x, FXAA_R(9, "xxxx"));
++	FXAA_OP2(_rsx_fp_mul, 6, _rsx_x | _rsx_y, FXAA_R(6, "xyzw"), FXAA_R(9, "xxxx"));
++	FXAA_OPK(_rsx_fp_max, 6, _rsx_x | _rsx_y, FXAA_R(6, "xyzw"), FXAA_K, FXAA_NONE, -8.0f, -8.0f, -8.0f, -8.0f);
++	FXAA_OPK(_rsx_fp_min, 6, _rsx_x | _rsx_y, FXAA_R(6, "xyzw"), FXAA_K, FXAA_NONE, 8.0f, 8.0f, 8.0f, 8.0f);
++	FXAA_OP2(_rsx_fp_mul, 6, _rsx_x | _rsx_y, FXAA_R(6, "xyzw"), FXAA_R(1, "zwzw"));
++
++#define FXAA_ALONG(into, t) \
++	FXAA_OPK(_rsx_fp_mad, 9, _rsx_x | _rsx_y, FXAA_R(6, "xyzw"), FXAA_K, FXAA_R(1, "xyzw"), t, t, t, t); \
++	FXAA_OP1(_rsx_fp_tex, into, _rsx_xyzw, FXAA_R(9, "xyzw"))
++
++	FXAA_ALONG(7, -1.0f / 6.0f);
++	FXAA_ALONG(3, 1.0f / 6.0f);
++	FXAA_OP2(_rsx_fp_add, 7, _rsx_xyzw, FXAA_R(7, "xyzw"), FXAA_R(3, "xyzw"));
++	FXAA_OPK(_rsx_fp_mul, 7, _rsx_xyzw, FXAA_R(7, "xyzw"), FXAA_K, FXAA_NONE, 0.5f, 0.5f, 0.5f, 0.5f);
++	FXAA_ALONG(8, -0.5f);
++	FXAA_ALONG(3, 0.5f);
++	FXAA_OP2(_rsx_fp_add, 8, _rsx_xyzw, FXAA_R(8, "xyzw"), FXAA_R(3, "xyzw"));
++	FXAA_OPK(_rsx_fp_mul, 8, _rsx_xyzw, FXAA_R(8, "xyzw"), FXAA_K, FXAA_NONE, 0.25f, 0.25f, 0.25f, 0.25f);
++	FXAA_OPK(_rsx_fp_mad, 8, _rsx_xyzw, FXAA_R(7, "xyzw"), FXAA_K, FXAA_R(8, "xyzw"), 0.5f, 0.5f, 0.5f, 0.5f);
++
++	/* the far blend, unless its luma left the neighbourhood's range: then the near one */
++	FXAA_LUMA(9, _rsx_x, FXAA_R(8, "xyzw"));
++	FXAA_OP2(_rsx_fp_slt, 9, _rsx_y, FXAA_R(9, "xxxx"), FXAA_R(5, "yyyy"));
++	FXAA_OP2(_rsx_fp_slt, 9, _rsx_z, FXAA_R(5, "zzzz"), FXAA_R(9, "xxxx"));
++	FXAA_OP2(_rsx_fp_max, 9, _rsx_y, FXAA_R(9, "yyyy"), FXAA_R(9, "zzzz"));
++	FXAA_OP2(_rsx_fp_add, 3, _rsx_xyzw, FXAA_R(7, "xyzw"), fxaa_negated(FXAA_R(8, "xyzw")));
++	FXAA_OP3(_rsx_fp_mad, 8, _rsx_xyzw, FXAA_R(3, "xyzw"), FXAA_R(9, "yyyy"), FXAA_R(8, "xyzw"));
++
++	/* low contrast keeps the pixel as it is (less blur) */
++	FXAA_OP2(_rsx_fp_add, 9, _rsx_x, FXAA_R(5, "zzzz"), fxaa_negated(FXAA_R(5, "yyyy")));
++	FXAA_OPK(_rsx_fp_mul, 9, _rsx_z, FXAA_R(5, "zzzz"), FXAA_K, FXAA_NONE, 0.125f, 0.125f, 0.125f, 0.125f);
++	FXAA_OPK(_rsx_fp_max, 9, _rsx_z, FXAA_R(9, "zzzz"), FXAA_K, FXAA_NONE, 0.0625f, 0.0625f, 0.0625f, 0.0625f);
++	FXAA_OP2(_rsx_fp_sge, 9, _rsx_y, FXAA_R(9, "xxxx"), FXAA_R(9, "zzzz"));
++	FXAA_OP2(_rsx_fp_add, 3, _rsx_xyzw, FXAA_R(8, "xyzw"), fxaa_negated(FXAA_R(2, "xyzw")));
++	FXAA_OP3(_rsx_fp_mad, 0, _rsx_xyzw, FXAA_R(3, "xyzw"), FXAA_R(9, "yyyy"), FXAA_R(2, "xyzw"));
++	return count;
++}
++
++#undef FXAA_ALONG
++#undef FXAA_LUMA
++#undef FXAA_OPK
++#undef FXAA_OP3
++#undef FXAA_OP2
++#undef FXAA_OP1
++#undef FXAA_NONE
++#undef FXAA_K
++#undef FXAA_R
++
++#endif
+diff --git a/port/ps3/src/ps3_gpu.c b/port/ps3/src/ps3_gpu.c
+index 8da0d8d..5729e62 100644
+--- a/port/ps3/src/ps3_gpu.c
++++ b/port/ps3/src/ps3_gpu.c
+@@ -2,6 +2,7 @@
+ ps3gl. One thread calls it at a time: the Direct3D thread, or the game's while that one is idle (d3d8_rsx.c). */
+ 
+ #include "ps3_gpu.h"
++#include "ps3_fxaa.h"
+ #include "ps3_spu.h"
+ #include "ps3_system.h"
+ #include "ps3_timers.h"
+@@ -1253,10 +1254,13 @@ static void blit_instruction_defaults(struct rsx_instruction *instruction)
+ 	}
+ }
+ 
+-/* a fragment program of up to 8 instructions into RSX memory */
++/* 1: FXAA in the present's blit (the whole picture, the HUD and the menus too); 0: off */
++#define PORT_FXAA 1
++
++/* a fragment program of up to PS3_FXAA_MAXIMUM_INSTRUCTIONS instructions into RSX memory */
+ static int fragment_program_store(const struct rsx_instruction *instructions, uint32_t count, uint32_t *offset)
+ {
+-	uint32_t words[8 * 8], index, word_count;
++	uint32_t words[PS3_FXAA_MAXIMUM_INSTRUCTIONS * 8], index, word_count;
+ 	void *memory;
+ 
+ 	word_count = rsx_fragment_encode(instructions, count, words);
+@@ -1365,6 +1369,38 @@ static int brightness_programs_build(void)
+ 	{
+ 		float k = (float)(level - PS3_GPU_BRIGHTNESS_NEUTRAL) / PS3_GPU_BRIGHTNESS_NEUTRAL;
+ 
++		if (PORT_FXAA)
++		{
++			struct rsx_instruction program[PS3_FXAA_MAXIMUM_INSTRUCTIONS];
++			uint32_t count = ps3_fxaa_instructions(program);
++
++			if (level != PS3_GPU_BRIGHTNESS_NEUTRAL)
++			{
++				/* the curve below, on FXAA's colour: MAD R1, -R0, R0, R0; MAD R0.xyz, R1, k, R0 */
++				for (index = 0; index < 2; index++)
++				{
++					blit_instruction_defaults(&program[count + index]);
++					program[count + index].opcode = _rsx_fp_mad;
++					program[count + index].destination_type = _rsx_register_temporary;
++				}
++				program[count].destination = 1;
++				program[count].mask = _rsx_xyzw;
++				for (index = 0; index < 3; index++)
++					program[count].source[index].type = _rsx_register_temporary;
++				program[count].source[0].negate = 1;
++				program[count + 1].mask = _rsx_xyz;
++				program[count + 1].source[0].type = _rsx_register_temporary;
++				program[count + 1].source[0].index = 1;
++				program[count + 1].source[1].type = _rsx_register_constant;
++				program[count + 1].source[2].type = _rsx_register_temporary;
++				for (index = 0; index < 4; index++)
++					program[count + 1].constant[index] = k;
++				count += 2;
++			}
++			if (fragment_program_store(program, count, &blit.brightness_offsets[level]) != 0)
++				return -1;
++			continue;
++		}
+ 		if (level == PS3_GPU_BRIGHTNESS_NEUTRAL)
+ 		{
+ 			blit.brightness_offsets[level] = blit.fragment_offset;
+@@ -1396,7 +1432,7 @@ static int brightness_programs_build(void)
+ 		if (fragment_program_store(instructions, 3, &blit.brightness_offsets[level]) != 0)
+ 			return -1;
+ 	}
+-	blit.present_offset = blit.fragment_offset;
++	blit.present_offset = PORT_FXAA ? blit.brightness_offsets[PS3_GPU_BRIGHTNESS_NEUTRAL] : blit.fragment_offset;
+ 	return 0;
+ }
+ 
+@@ -1416,16 +1452,17 @@ static void blit_quad(unsigned display_width, unsigned display_height, float lef
+ 	float *vertices = ps3_gpu_scratch(4 * 8 * sizeof(float), 16, &vertices_offset);
+ 	float x0 = left / display_width * 2.0f - 1.0f, x1 = right / display_width * 2.0f - 1.0f;
+ 	float y0 = 1.0f - top / display_height * 2.0f, y1 = 1.0f - bottom / display_height * 2.0f;
++	float pixel_u = 1.0f / (right - left), pixel_v = 1.0f / (bottom - top);
+ 
+ 	if (!vertices)
+ 		return;
+ 	{
+ 		const float quad[4][8] =
+ 		{
+-			{ x0, y0, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f },
+-			{ x1, y0, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f },
+-			{ x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f },
+-			{ x0, y1, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f },
++			{ x0, y0, 0.0f, 1.0f, 0.0f, 0.0f, pixel_u, pixel_v },
++			{ x1, y0, 0.0f, 1.0f, 1.0f, 0.0f, pixel_u, pixel_v },
++			{ x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, pixel_u, pixel_v },
++			{ x0, y1, 0.0f, 1.0f, 0.0f, 1.0f, pixel_u, pixel_v },
+ 		};
+ 
+ 		memcpy(vertices, quad, sizeof(quad));
+@@ -1484,7 +1521,8 @@ static void blit_draw(uint32_t offset, uint32_t pitch, uint32_t width, uint32_t
+ 	}
+ 
+ 	ps3_gpu_set_vertex_program(&blit.vertex);
+-	fragment_program_load(blit.present_offset, 0x40, 2, 1, 1);
++	/* (all four components of f[TEX0]: zw is a pixel's size) */
++	fragment_program_load(blit.present_offset, 0x40, PS3_FXAA_REGISTERS, 1, 0);
+ 	fragment.program = NULL;
+ 
+ 	memset(&texture, 0, sizeof(texture));
 diff --git a/port/ps3/xbox/d3d8_rsx.c b/port/ps3/xbox/d3d8_rsx.c
 index c3ac864..b9c4817 100644
 --- a/port/ps3/xbox/d3d8_rsx.c
