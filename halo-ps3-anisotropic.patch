@@ -1,5 +1,5 @@
 diff --git a/port/ps3/spu/spu_direct3d.c b/port/ps3/spu/spu_direct3d.c
-index e023e24..6374eab 100644
+index e023e24..7965419 100644
 --- a/port/ps3/spu/spu_direct3d.c
 +++ b/port/ps3/spu/spu_direct3d.c
 @@ -3257,6 +3257,11 @@ static uint32_t anisotropy_level(uint32_t maximum)
@@ -54,6 +54,15 @@ index e023e24..6374eab 100644
  	fragment.program = 0;
  	memset(&texture, 0, sizeof(texture));
  	texture.offset = offset;
+@@ -5478,6 +5496,8 @@ static void blit_draw(uint32_t display_width, uint32_t display_height, uint32_t
+ 	texture_cache_dirty = 1;
+ 	blit_quad(display_width, display_height, left, top, f_add(left, f_from_u32(picture_width)),
+ 		f_add(top, f_from_u32(picture_height)));
++	/* ps3_gpu.c's: the next frame's draws wait until FXAA has read the back buffer */
++	rsx_wait_for_idle();
+ }
+ 
+ 
 diff --git a/port/ps3/src/ps3_fxaa.h b/port/ps3/src/ps3_fxaa.h
 new file mode 100644
 index 0000000..c8a1666
@@ -228,7 +237,7 @@ index 0000000..c8a1666
 +
 +#endif
 diff --git a/port/ps3/src/ps3_gpu.c b/port/ps3/src/ps3_gpu.c
-index 8da0d8d..5729e62 100644
+index 8da0d8d..c358be0 100644
 --- a/port/ps3/src/ps3_gpu.c
 +++ b/port/ps3/src/ps3_gpu.c
 @@ -2,6 +2,7 @@
@@ -335,6 +344,15 @@ index 8da0d8d..5729e62 100644
  	fragment.program = NULL;
  
  	memset(&texture, 0, sizeof(texture));
+@@ -1507,6 +1545,8 @@ static void blit_draw(uint32_t offset, uint32_t pitch, uint32_t width, uint32_t
+ 		texture_unit_off(unit);
+ 	texture_cache_dirty = 1;
+ 	blit_quad(display_width, display_height, left, top, left + picture_width, top + picture_height);
++	/* the next frame's draws wait until FXAA has read the back buffer */
++	rsxSetWaitForIdle(context);
+ }
+ 
+ /* ---------- the half resolution particles (d3d8_rsx.c's particles_begin, particles_end) */
 diff --git a/port/ps3/xbox/d3d8_rsx.c b/port/ps3/xbox/d3d8_rsx.c
 index c3ac864..b9c4817 100644
 --- a/port/ps3/xbox/d3d8_rsx.c
