@@ -1,0 +1,28 @@
+name: Build PS3 pkg with anisotropic filtering
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Apply patch
+        run: git apply --verbose halo-ps3-anisotropic.patch
+      - name: Get the PS3 toolchain image
+        run: |
+          docker pull mayo2853/ps3dev-latest:latest
+          docker tag mayo2853/ps3dev-latest:latest ps3dev-latest:latest
+      - name: Build package
+        run: ./build.sh -j4 pkg DEBUG=0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: halo_ps3_af
+          path: build/ps3/halo_ps3.pkg
+          if-no-files-found: error
